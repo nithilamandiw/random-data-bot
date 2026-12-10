@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 from html import escape
 import re
 import string
@@ -10,14 +11,16 @@ import unicodedata
 
 from faker import Faker
 from faker.config import AVAILABLE_LOCALES
+from faker.generator import Generator
 import phonenumbers
 import pycountry
 
 
 DEFAULT_LOCALE = "en_US"
-RECENT_NAME_LIMIT = 25
+RECENT_NAME_LIMIT = 100
+RECENT_NAME_PART_LIMIT = 15
 NAME_GENERATION_ATTEMPTS = 50
-RECENT_NAMES_BY_COUNTRY: dict[str, deque[str]] = {}
+RECENT_NAMES_BY_COUNTRY: dict[str, deque[NameCandidate]] = {}
 
 ALIASES = {
     "uk": "gb",
@@ -937,6 +940,63 @@ class AddressCityUnavailableError(ValueError):
     """Raised when a requested city is not in the curated address dataset."""
 
 
+def normalize_name(value: str) -> str:
+    return " ".join(unicodedata.normalize("NFC", value).casefold().split())
+
+
+@dataclass(frozen=True)
+class NameCandidate:
+    text: str
+    parts: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def identity(self) -> tuple[tuple[str, str], ...]:
+        # Titles and suffixes do not turn the same person's name into a new one.
+        return tuple((kind, normalize_name(value)) for kind, value in self.parts) or (
+            ("full", normalize_name(self.text)),
+        )
+
+    @property
+    def component_keys(self) -> frozenset[tuple[str, str]]:
+        # Track compound given names individually; keep surnames such as
+        # "de Silva" intact. Never split a name by assuming Western name order.
+        return frozenset(
+            (kind, part)
+            for kind, value in self.identity
+            for part in (re.split(r"[\s-]+", value) if kind == "given" else [value])
+            if part
+        )
+
+
+class NamePartGenerator(Generator):
+    """Observe Faker's name fields without changing its locale-specific format."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.name_parts: list[tuple[str, str]] = []
+
+    def format(self, formatter: str, *args, **kwargs):
+        value = super().format(formatter, *args, **kwargs)
+        if formatter.startswith(("first_name", "given_name", "middle_name")):
+            self.name_parts.append(("given", str(value)))
+        elif formatter.startswith("last_name"):
+            self.name_parts.append(("family", str(value)))
+        return value
+
+    def name_candidate(self) -> NameCandidate:
+        self.name_parts.clear()
+        text = self.format("name")
+        return NameCandidate(text, tuple(self.name_parts))
+
+
+@lru_cache(maxsize=128)
+def get_name_generator(locale: str) -> NamePartGenerator:
+    generator = NamePartGenerator()
+    # Keep the provider's gender, name order, and compound-name conventions.
+    Faker(locale, generator=generator)
+    return generator
+
+
 def normalize_country_code(raw_code: str) -> str:
     compact = raw_code.strip().lower().replace(" ", "").replace("-", "_")
     return ALIASES.get(compact, compact).upper()
@@ -965,33 +1025,55 @@ def generate_name(raw_code: str) -> tuple[str, ResolvedCountry]:
     country = resolve_country(raw_code)
 
     if country.code == "LK":
-        return generate_distinct_name(country.code, generate_sri_lankan_name), country
+        return generate_sri_lankan_name(), country
 
-    fake = Faker(country.locale)
-    return generate_distinct_name(country.code, fake.name), country
+    generator = get_name_generator(country.locale)
+    return generate_distinct_name(country.code, generator.name_candidate), country
 
 
 def generate_sri_lankan_name() -> str:
     fake = Faker()
-    first = fake.random_element(SRI_LANKAN_FIRST_NAMES)
-    last = fake.random_element(SRI_LANKAN_LAST_NAMES)
-    return f"{first} {last}"
+
+    def candidate() -> NameCandidate:
+        first = fake.random_element(SRI_LANKAN_FIRST_NAMES)
+        last = fake.random_element(SRI_LANKAN_LAST_NAMES)
+        return NameCandidate(f"{first} {last}", (("given", first), ("family", last)))
+
+    return generate_distinct_name("LK", candidate)
 
 
-def generate_distinct_name(country_code: str, generator: Callable[[], str]) -> str:
+def generate_distinct_name(
+    country_code: str, generator: Callable[[], NameCandidate]
+) -> str:
     recent_names = RECENT_NAMES_BY_COUNTRY.setdefault(
         country_code, deque(maxlen=RECENT_NAME_LIMIT)
     )
+    recent_identities = {name.identity for name in recent_names}
+    # Newer occurrences cost more, so a small pool can reuse the least-recent
+    # components instead of getting stuck or returning the last rejected name.
+    recent_parts: Counter[tuple[str, str]] = Counter()
+    for age, name in enumerate(list(recent_names)[-RECENT_NAME_PART_LIMIT:], start=1):
+        for part in name.component_keys:
+            recent_parts[part] += age
 
+    best_candidate = None
+    best_score = None
     for _ in range(NAME_GENERATION_ATTEMPTS):
         candidate = generator()
-        if candidate not in recent_names:
-            recent_names.append(candidate)
-            return candidate
+        repeated_parts = candidate.component_keys & recent_parts.keys()
+        score = (
+            candidate.identity in recent_identities,
+            len(repeated_parts),
+            sum(recent_parts[part] for part in repeated_parts),
+        )
+        if best_score is None or score < best_score:
+            best_candidate, best_score = candidate, score
+        if score == (False, 0, 0):
+            break
 
-    candidate = generator()
-    recent_names.append(candidate)
-    return candidate
+    assert best_candidate is not None
+    recent_names.append(best_candidate)
+    return best_candidate.text
 
 
 def generate_fake_address(raw_code: str, city_name: str | None = None) -> FakeAddress:

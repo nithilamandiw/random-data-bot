@@ -101,6 +101,18 @@ ae, ar, au, br, ca, cn, de, fr, gb, in, jp, lk, mt, mx, sg, us, vn
 
 Other valid countries still work, but they may use a random fallback address style when exact local address data is unavailable.
 
+## Name Variety
+
+Names use country-specific Faker formats, with curated first names and surnames
+for Sri Lanka. Both name commands and address results share recent-name history
+per country, across users of the running bot.
+
+The generator prefers names that avoid the last 100 full names and the given names
+and surnames used in the last 15 results. It keeps local name order, compound names,
+and scripts instead of inventing spellings. If a pool is too small to avoid all
+repeats, it selects the least repetitive candidate from up to 50 attempts.
+This history stays in memory and resets when the bot restarts.
+
 ## Phone Numbers
 
 Phone numbers are normalized to compact international format:

@@ -1,12 +1,21 @@
 import unittest
 import re
+from itertools import cycle
+from unittest.mock import Mock
 
+from faker import Faker
 import phonenumbers
 import pycountry
 
 from random_data_bot.country_names import (
     ADDRESS_DETAILS_BY_COUNTRY,
     EU_IBAN_SPECS,
+    LOCALE_BY_COUNTRY,
+    NAME_GENERATION_ATTEMPTS,
+    NameCandidate,
+    NamePartGenerator,
+    RECENT_NAME_LIMIT,
+    RECENT_NAME_PART_LIMIT,
     RECENT_NAMES_BY_COUNTRY,
     SRI_LANKAN_FIRST_NAMES,
     SRI_LANKAN_LAST_NAMES,
@@ -17,10 +26,126 @@ from random_data_bot.country_names import (
     format_fake_iban,
     generate_fake_address,
     generate_fake_iban,
+    generate_distinct_name,
     generate_name,
     get_calling_code,
     resolve_country,
 )
+
+
+class NameVarietyTests(unittest.TestCase):
+    def setUp(self):
+        RECENT_NAMES_BY_COUNTRY.clear()
+
+    def tearDown(self):
+        RECENT_NAMES_BY_COUNTRY.clear()
+
+    @staticmethod
+    def candidate(first, last):
+        return NameCandidate(f"{first} {last}", (("given", first), ("family", last)))
+
+    def test_avoids_reusing_either_given_name_or_surname(self):
+        generate_distinct_name("LK", lambda: self.candidate("Kasun", "Perera"))
+        source = Mock(side_effect=[
+            self.candidate("Kasun", "Silva"),
+            self.candidate("Nethmi", "Perera"),
+            self.candidate("Hiruni", "Fernando"),
+        ])
+
+        self.assertEqual(generate_distinct_name("LK", source), "Hiruni Fernando")
+
+    def test_compound_given_names_share_component_history(self):
+        generate_distinct_name("MX", lambda: self.candidate("Juan Carlos", "García"))
+        source = Mock(side_effect=[
+            self.candidate("Juan Pablo", "López"),
+            self.candidate("Luis Miguel", "Martínez"),
+        ])
+
+        self.assertEqual(generate_distinct_name("MX", source), "Luis Miguel Martínez")
+
+    def test_title_case_and_unicode_changes_do_not_bypass_history(self):
+        generate_distinct_name("FR", lambda: self.candidate("José", "Martin"))
+        source = Mock(side_effect=[
+            NameCandidate("Dr. JOSE\u0301 MARTIN", (("given", "JOSE\u0301"), ("family", "MARTIN"))),
+            self.candidate("Alice", "Bernard"),
+        ])
+
+        self.assertEqual(generate_distinct_name("FR", source), "Alice Bernard")
+
+    def test_small_pool_prefers_new_full_name_to_exact_repeat(self):
+        original = self.candidate("Ana", "Silva")
+        alternative = self.candidate("Ana", "Costa")
+        generate_distinct_name("PT", lambda: original)
+        source = Mock(side_effect=cycle([original, alternative, original]))
+
+        self.assertEqual(generate_distinct_name("PT", source), alternative.text)
+        self.assertEqual(source.call_count, NAME_GENERATION_ATTEMPTS)
+
+    def test_small_pool_prefers_older_component_when_reuse_is_needed(self):
+        generate_distinct_name("PT", lambda: self.candidate("Ana", "Silva"))
+        generate_distinct_name("PT", lambda: self.candidate("Beatriz", "Costa"))
+        source = Mock(side_effect=cycle([
+            self.candidate("Clara", "Costa"),
+            self.candidate("Diana", "Silva"),
+        ]))
+
+        self.assertEqual(generate_distinct_name("PT", source), "Diana Silva")
+
+    def test_exhausted_pool_still_returns_without_unbounded_retries(self):
+        source = Mock(return_value=self.candidate("Ana", "Silva"))
+        generate_distinct_name("PT", source)
+        source.reset_mock()
+
+        self.assertEqual(generate_distinct_name("PT", source), "Ana Silva")
+        self.assertEqual(source.call_count, NAME_GENERATION_ATTEMPTS)
+
+    def test_country_histories_are_independent(self):
+        source = Mock(return_value=self.candidate("Alex", "Smith"))
+        generate_distinct_name("US", source)
+        source.reset_mock()
+
+        self.assertEqual(generate_distinct_name("GB", source), "Alex Smith")
+        self.assertEqual(source.call_count, 1)
+
+    def test_history_is_bounded(self):
+        for index in range(RECENT_NAME_LIMIT + 5):
+            generate_distinct_name("US", lambda: self.candidate(f"First{index}", f"Last{index}"))
+
+        history = RECENT_NAMES_BY_COUNTRY["US"]
+        self.assertEqual(len(history), RECENT_NAME_LIMIT)
+        self.assertEqual(history[0].text, "First5 Last5")
+
+    def test_faker_formats_are_preserved_and_parts_are_recorded(self):
+        locales = {resolve_country(code).locale for code in LOCALE_BY_COUNTRY}
+        for locale in sorted(locales):
+            with self.subTest(locale=locale):
+                generator = NamePartGenerator()
+                tracked = Faker(locale, generator=generator)
+                original = Faker(locale)
+                tracked.seed_instance(42)
+                original.seed_instance(42)
+                for _ in range(5):
+                    candidate = generator.name_candidate()
+                    self.assertEqual(candidate.text, original.name())
+                    self.assertEqual({kind for kind, _ in candidate.parts}, {"given", "family"})
+                    for _, part in candidate.parts:
+                        self.assertIn(part, candidate.text)
+
+    def test_sri_lankan_addresses_and_names_share_component_history(self):
+        # A fixed random stream makes this an integration regression, not a
+        # probabilistic assertion. Restore it for the rest of the test suite.
+        random = Faker().random
+        previous_state = random.getstate()
+        self.addCleanup(random.setstate, previous_state)
+        Faker.seed(2026)
+        recent = []
+        for index in range(60):
+            name = generate_name("lk")[0] if index % 2 else generate_fake_address("lk").name
+            first, last = name.split(" ", 1)
+            self.assertNotIn(first, [parts[0] for parts in recent])
+            self.assertNotIn(last, [parts[1] for parts in recent])
+            recent.append((first, last))
+            recent = recent[-RECENT_NAME_PART_LIMIT:]
 
 
 class CountryNameTests(unittest.TestCase):
